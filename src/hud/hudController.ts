@@ -1,6 +1,8 @@
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
+  ImageContainerProperty,
+  ImageRawDataUpdate,
   CreateStartUpPageContainer,
   RebuildPageContainer,
   TextContainerUpgrade,
@@ -9,6 +11,11 @@ import {
 import type { NavRoute } from '../data/subwayGraph'
 import type { ArrivalResult, TrainArrival } from '../services/subwayApi'
 import { formatStationDisplay } from '../utils/stationName.ts'
+import {
+  MINIMAP_HEIGHT,
+  MINIMAP_WIDTH,
+  renderVectorMinimapPng,
+} from './vectorMinimap.ts'
 
 const FOOTER_TEXT = '[탭] 다음정거장  [스크롤] 이전/다음역  [더블탭] 종료'
 
@@ -30,7 +37,7 @@ export function formatArrivalLine(prefix: string, a: TrainArrival): string {
   const posTag = a.arvlMsg3 ? ` (${a.arvlMsg3})` : ''
   return truncateText(
     `${prefix}: ${statusTag}${dest ? `${dest} · ` : ''}${a.arvlMsg2}${posTag}`,
-    40,
+    22,
   )
 }
 
@@ -73,30 +80,27 @@ export function formatMainHudText(
 ): string {
   if (!route) {
     if (!fromStation && !toStation) {
-      return 'SubwayQuickExit 준비됨\n\n휴대폰 앱에서 출발역/목적지를 검색하거나\n즐겨찾기 경로를 선택하면 안내가 시작됩니다.'
+      return 'SubwayQuickExit 준비됨\n\n휴대폰 앱에서 출발·목적지\n검색 또는 즐겨찾기 선택 시\n안내가 시작됩니다.'
     }
     if (fromStation && !toStation) {
-      return `출발역: ${formatStationDisplay(fromStation)}\n\n휴대폰 앱에서 목적지를 선택하면\n최적 경로와 빠른하차 안내가 시작됩니다.`
+      return `출발: ${formatStationDisplay(fromStation)}\n\n목적지를 선택하면\n경로 안내가 시작됩니다.`
     }
     if (!fromStation && toStation) {
-      return `도착역: ${formatStationDisplay(toStation)}\n\n휴대폰 앱에서 출발역을 선택하면\n최적 경로와 빠른하차 안내가 시작됩니다.`
+      return `도착: ${formatStationDisplay(toStation)}\n\n출발역을 선택하면\n경로 안내가 시작됩니다.`
     }
-    return '출발역과 도착역을 다르게 선택하면\n최적 경로와 빠른하차 문이 표시됩니다.'
+    return '출발역과 도착역을 다르게\n선택하면 안내가 시작됩니다.'
   }
   const cur = route.steps[stepIdx]
   if (!cur) return '경로 정보 없음'
 
-  const diagram = renderTrainDiagram(cur.totalCars, cur.car)
   const doorRole = cur.kind === 'board' || cur.kind === 'ride' ? '추천탑승' : '빠른하차'
 
   const lines = [
-    truncateText(
-      `현재: ${cur.actionTitle} · ${cur.direction} (${stepIdx + 1}/${route.steps.length})`,
-      40,
-    ),
-    truncateText(`${doorRole}: [ ${cur.car} - ${cur.door} ] 번 문 -> ${cur.targetLabel}`, 40),
-    `열차: ${diagram}`,
-    truncateText(`안내: ${cur.note}`, 40),
+    truncateText(`${cur.actionTitle}`, 22),
+    truncateText(`${cur.direction} (${stepIdx + 1}/${route.steps.length})`, 22),
+    truncateText(`${doorRole}: ${cur.car}-${cur.door}번 문`, 22),
+    truncateText(`목표: ${cur.targetLabel}`, 22),
+    truncateText(`안내: ${cur.note}`, 22),
   ]
 
   if (latestArrival.ok && latestArrival.arrivals.length > 0) {
@@ -105,7 +109,7 @@ export function formatMainHudText(
       lines.push(formatArrivalLine('다음차', latestArrival.arrivals[1]))
     }
   } else {
-    lines.push(truncateText(`실시간: ${latestArrival.message}`, 40))
+    lines.push(truncateText(`실시간: ${latestArrival.message}`, 22))
   }
 
   return lines.join('\n')
@@ -168,9 +172,9 @@ export async function initHudController(callbacks: HudCallbacks): Promise<HudCon
   })
 
   const mainContainer = new TextContainerProperty({
-    xPosition: 0,
+    xPosition: 208,
     yPosition: 36,
-    width: 576,
+    width: 368,
     height: 208,
     borderWidth: 0,
     borderColor: 5,
@@ -179,6 +183,15 @@ export async function initHudController(callbacks: HudCallbacks): Promise<HudCon
     containerName: 'hud_main',
     content: lastMainText,
     isEventCapture: 1,
+  })
+
+  const minimapContainer = new ImageContainerProperty({
+    xPosition: 4,
+    yPosition: 68,
+    width: MINIMAP_WIDTH,
+    height: MINIMAP_HEIGHT,
+    containerID: 4,
+    containerName: 'hud_minimap',
   })
 
   const botContainer = new TextContainerProperty({
@@ -196,8 +209,9 @@ export async function initHudController(callbacks: HudCallbacks): Promise<HudCon
   })
 
   const pagePayload = {
-    containerTotalNum: 3,
+    containerTotalNum: 4,
     textObject: [topContainer, mainContainer, botContainer],
+    imageObject: [minimapContainer],
   }
 
   const created = await bridge.createStartUpPageContainer(new CreateStartUpPageContainer(pagePayload))
@@ -214,15 +228,50 @@ export async function initHudController(callbacks: HudCallbacks): Promise<HudCon
 
   let renderTimer: number | null = null
   let isShutDown = false
+  let minimapSeq = 0
+  let lastMinimapKey = ''
+
+  const minimapKeyOf = (snap: HudSnapshot) => {
+    const cur = snap.route?.steps[snap.stepIdx]
+    return `${snap.fromStation}|${snap.toStation}|${snap.route?.legsSummary ?? ''}|${snap.stepIdx}|${cur?.car ?? ''}-${cur?.door ?? ''}|${cur?.targetLabel ?? ''}`
+  }
+
+  const pushMinimap = async (snap: HudSnapshot): Promise<boolean> => {
+    const seq = ++minimapSeq
+    const pngBytes = await renderVectorMinimapPng(
+      snap.route,
+      snap.stepIdx,
+      snap.fromStation,
+      snap.toStation,
+    )
+    if (!pngBytes || seq !== minimapSeq || isShutDown) return false
+    const res = await bridge
+      .updateImageRawData(
+        new ImageRawDataUpdate({
+          containerID: 4,
+          containerName: 'hud_minimap',
+          imageData: pngBytes,
+        }),
+      )
+      .catch(() => null)
+    return res !== null
+  }
+
+  if (hudOk) {
+    const key = minimapKeyOf(initial)
+    void pushMinimap(initial).then(ok => {
+      if (ok) lastMinimapKey = key
+    })
+  }
 
   const scheduleRender = () => {
-    if (isShutDown) return
+    if (!hudOk || isShutDown) return
     if (renderTimer !== null) {
       window.clearTimeout(renderTimer)
     }
     renderTimer = window.setTimeout(async () => {
       renderTimer = null
-      if (isShutDown) return
+      if (!hudOk || isShutDown) return
       const snap = callbacks.getSnapshot()
       const nextTop = formatTopBarText(
         snap.route,
@@ -265,6 +314,12 @@ export async function initHudController(callbacks: HudCallbacks): Promise<HudCon
             }),
           )
           .catch(() => false)
+      }
+
+      const nextMinimapKey = minimapKeyOf(snap)
+      if (nextMinimapKey !== lastMinimapKey) {
+        const ok = await pushMinimap(snap)
+        if (ok) lastMinimapKey = nextMinimapKey
       }
     }, 80)
   }

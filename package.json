@@ -1,7 +1,7 @@
 {
   "name": "subway-quick-exit",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.2.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
